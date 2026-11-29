@@ -51,7 +51,7 @@ run(f"uv venv {venv_dir} --python 3.11 --clear")
 print("⏳ 3/4: AI Packages...", flush=True)
 notify_progress(55, "AI Packages install ho rahe hain...")
 run(f"uv pip install --python {py_bin} torch torchaudio --index-url https://download.pytorch.org/whl/cu121")
-run(f'uv pip install --python {py_bin} coqui-tts "transformers<5" fastapi uvicorn soundfile requests pydantic numpy')
+run(f'uv pip install --python {py_bin} coqui-tts "transformers<5" fastapi uvicorn soundfile requests pydantic numpy six')
 
 print("⏳ 4/4: AI Model लोड हो रहा है...", flush=True)
 notify_progress(80, "XTTS-v2 Model GPU mein load ho raha hai...")
