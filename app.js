@@ -495,7 +495,28 @@ function splitChunks(text,max=140){
   if(c.length>max){if(cur){out.push(cur);cur=""}let b="";for(const w of c.split(/\s+/)){if((b+" "+w).trim().length>max){if(b)out.push(b);b=w}else b=b?b+" "+w:w}if(b)out.push(b)}
   else if((cur+" "+c).trim().length>max){if(cur)out.push(cur);cur=c}else cur=cur?cur+" "+c:c;
  }
- if(cur)out.push(cur);return out;
+ if(cur)out.push(cur);
+ return out.filter(c=>/[A-Za-z0-9\u0900-\u097F]/.test(c));
+}
+async function fetchChunkWithRetry(url,bodyObj,signal){
+ let lastErr=null;
+ for(let attempt=0;attempt<2;attempt++){
+  if(signal?.aborted)throw new DOMException("Aborted","AbortError");
+  try{
+   const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(bodyObj),signal});
+   if(r.ok)return await r.blob();
+   const errTxt=await r.text().catch(()=>"");
+   let detail="";
+   try{const j=JSON.parse(errTxt);detail=j?.error||j?.detail||""}catch(_){}
+   lastErr=new Error(detail||("Server Error "+r.status));
+   if(r.status<500||attempt===1)throw lastErr;
+  }catch(e){
+   if(e.name==="AbortError"||attempt===1)throw e;
+   lastErr=e;
+  }
+  await new Promise(res=>setTimeout(res,600));
+ }
+ throw lastErr||new Error("Request Failed");
 }
 function cancelAiGeneration(){aiCancelled=true;if(tickTimer){clearInterval(tickTimer);tickTimer=null}if(aiAbort){aiAbort.abort();aiAbort=null}}
 
@@ -597,6 +618,7 @@ async function generateAiVoiceBlob(){
   const ev=$("edgeVoiceSelect").value,er=$("edgeRateSelect").value,key="edge::"+ev+"::"+er+"::"+text;
   if(generatedMp3Url&&lastGeneratedKey===key)return{url:generatedMp3Url,vid:"edge:"+ev,fname:"voice_studio_edge.mp3"};
   const chunks=splitChunks(text,350),blobs=[],gb=$("generateAiBtn"),db=$("downloadMp3Btn");
+  if(!chunks.length)return alert("कृपया सही हिंदी या English शब्द लिखें।");
   aiCancelled=false;isGenerating=true;aiAbort=new AbortController();gb.disabled=db.disabled=true;
   let fakePct=5;updateProcessingUI(fakePct,"हिस्सा 1 / "+chunks.length);
   if(tickTimer)clearInterval(tickTimer);
@@ -607,8 +629,7 @@ async function generateAiVoiceBlob(){
     if(aiCancelled)break;
     const basePct=Math.max(5,Math.round((i/chunks.length)*100));
     updateProcessingUI(basePct,"हिस्सा "+(i+1)+" / "+chunks.length);
-    const r=await fetch(EDGE_TTS_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:chunks[i],voice:ev,rate:er,pitch:"+0Hz"}),signal:aiAbort.signal});
-    if(!r.ok)throw new Error("TTS Error "+r.status);blobs.push(await r.blob());
+    blobs.push(await fetchChunkWithRetry(EDGE_TTS_URL,{text:chunks[i],voice:ev,rate:er,pitch:"+0Hz"},aiAbort.signal));
    }
    if(tickTimer){clearInterval(tickTimer);tickTimer=null}
    if(!blobs.length){isGenerating=false;$("bgVoiceBanner").classList.add("hidden");$("generatedAudioBox").classList.add("hidden");st.textContent="⚠️ रद्द किया गया।";st.className="status bad";return null}
@@ -645,6 +666,7 @@ async function generateAiVoiceBlob(){
   return{url:generatedMp3Url,vid,fname:raw+"_cloned.mp3"};
  }
  const chunks=splitChunks(text,140),blobs=[],gb=$("generateAiBtn"),db=$("downloadMp3Btn");
+ if(!chunks.length)return alert("कृपया सही हिंदी या English शब्द लिखें।");
  aiCancelled=false;isGenerating=true;aiAbort=new AbortController();gb.disabled=db.disabled=true;
  let fakePct=5;updateProcessingUI(fakePct,"हिस्सा 1 / "+chunks.length);
  if(tickTimer)clearInterval(tickTimer);
@@ -655,8 +677,7 @@ async function generateAiVoiceBlob(){
    if(aiCancelled)break;
    const pct=Math.max(5,Math.round((i/chunks.length)*100));
    updateProcessingUI(pct,"हिस्सा "+(i+1)+" / "+chunks.length);
-   const r=await fetch(aiServerUrl+"/clone",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:chunks[i],language:detectLang(chunks[i]),speaker_url:v.audio_url}),signal:aiAbort.signal});
-   if(!r.ok)throw new Error("Server Error "+r.status);blobs.push(await r.blob());
+   blobs.push(await fetchChunkWithRetry(aiServerUrl+"/clone",{text:chunks[i],language:detectLang(chunks[i]),speaker_url:v.audio_url},aiAbort.signal));
   }
   if(tickTimer){clearInterval(tickTimer);tickTimer=null}
   if(!blobs.length){isGenerating=false;$("bgVoiceBanner").classList.add("hidden");$("generatedAudioBox").classList.add("hidden");st.textContent="⚠️ रद्द किया गया।";st.className="status bad";return null}
