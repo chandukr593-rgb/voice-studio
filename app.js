@@ -1,7 +1,7 @@
 const CONFIG = {
-  SUPABASE_URL: "YOUR_SUPABASE_URL",
-  SUPABASE_ANON_KEY: "YOUR_SUPABASE_ANON_KEY",
-  GOOGLE_CLIENT_ID: "YOUR_GOOGLE_CLIENT_ID"
+  SUPABASE_URL: "https://pbffjuqifadnqdddeqwc.supabase.co",
+  SUPABASE_ANON_KEY: "sb_publishable_64rcnA_hORGgec-u-JEKHQ_3kDlGiTV",
+  GOOGLE_CLIENT_ID: "383565719071-otmjg01viggma9e4496r66tmj5u1g7cq.apps.googleusercontent.com"
 };
 
 const EDGE_URL = CONFIG.SUPABASE_URL + "/functions/v1/telegram-bot";
@@ -31,18 +31,18 @@ let currentProfile = null;
 let currentMode = "fast";
 let elState = { active: false, account_name: "Checking...", remaining: 0, limit: 0, voices: [] };
 let avatarBlob = null;
-let rawGoogleNonce = "";
 let pollTimer = null;
 let userCheckTimer = null;
 let abortCtrl = null;
 let isGenerating = false;
 let currentAudioUrl = "";
-let googleRetries = 0;
+let handlingAuth = false;
 
 const $ = (id) => document.getElementById(id);
 
 function showToast(msg, type = "info") {
   const el = $("toast");
+  if (!el) return;
   el.textContent = msg;
   el.className = "toast show " + type;
   clearTimeout(el._t);
@@ -66,25 +66,38 @@ async function edgeCall(payload, withAuth = false) {
 
 async function loadSiteInfo() {
   try {
-    const r = await edgeCall({ action: "site_info" });
-    const d = await r.json();
-    if (!d.ok) return;
-    if (d.notice) {
-      $("noticeText").textContent = d.notice;
+    const { data } = await sb.from("site_settings").select("key,value").in("key", ["telegram_url", "announcement_text", "bot_logo_url"]);
+    const m = Object.fromEntries((data || []).map((r) => [r.key, r.value || ""]));
+    let notice = m.announcement_text || "";
+    let tgUrl = m.telegram_url || "";
+    let logoUrl = m.bot_logo_url || "";
+
+    if (!notice && !tgUrl && !logoUrl) {
+      const r = await edgeCall({ action: "site_info" });
+      const d = await r.json().catch(() => ({}));
+      if (d.ok) {
+        notice = d.notice || "";
+        tgUrl = d.telegram_url || "";
+        logoUrl = d.logo_url || "";
+      }
+    }
+
+    if (notice.trim()) {
+      $("noticeText").textContent = notice.trim();
       $("noticeBar").classList.remove("hidden");
     } else {
       $("noticeBar").classList.add("hidden");
     }
-    if (d.logo_url) {
-      $("siteLogo").src = d.logo_url;
+    if (logoUrl.trim()) {
+      $("siteLogo").src = logoUrl.trim();
       $("siteLogo").style.visibility = "visible";
-      $("faviconLink").href = d.logo_url;
-      $("appleIconLink").href = d.logo_url;
+      $("faviconLink").href = logoUrl.trim();
+      $("appleIconLink").href = logoUrl.trim();
     }
-    if (d.telegram_url) {
-      $("tgSupportLink").href = d.telegram_url;
+    if (tgUrl.trim()) {
+      $("tgSupportLink").href = tgUrl.trim();
       $("tgSupportLink").classList.remove("hidden");
-      $("pendingTgLink").href = d.telegram_url;
+      $("pendingTgLink").href = tgUrl.trim();
       $("pendingTgLink").classList.remove("hidden");
     }
   } catch (_) {}
@@ -95,81 +108,106 @@ async function sha256Hex(str) {
   return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function initGoogleAuth() {
-  if (!CONFIG.GOOGLE_CLIENT_ID || CONFIG.GOOGLE_CLIENT_ID.includes("YOUR_")) return;
-  if (!window.google?.accounts?.id) {
-    if (googleRetries < 20) {
-      googleRetries++;
-      setTimeout(initGoogleAuth, 300);
-    }
-    return;
+async function loginWithGoogle() {
+  if (location.protocol === "file:" || location.origin === "null") {
+    return showToast("Google Login only works on live https:// website.", "error");
   }
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  rawGoogleNonce = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
-  sha256Hex(rawGoogleNonce).then((hashedNonce) => {
-    window.google.accounts.id.initialize({
-      client_id: CONFIG.GOOGLE_CLIENT_ID,
-      nonce: hashedNonce,
-      callback: async (response) => {
-        try {
-          const { error } = await sb.auth.signInWithIdToken({
-            provider: "google",
-            token: response.credential,
-            nonce: rawGoogleNonce
-          });
-          if (error) showToast(error.message, "error");
-        } catch (_) {
-          showToast("Google sign-in failed", "error");
-        }
-      }
-    });
-    const btn = $("googleBtnWrap");
-    btn.innerHTML = "";
-    window.google.accounts.id.renderButton(btn, { theme: "filled_black", size: "large", width: 280, shape: "pill" });
+  const r = location.origin + location.pathname.replace(/index\.html$/, "");
+  const rawNonce = crypto.randomUUID ? crypto.randomUUID() : (Date.now() + "_" + Math.random().toString(36).slice(2));
+  localStorage.setItem("vs_g_nonce", rawNonce);
+  const hashedNonce = await sha256Hex(rawNonce);
+  const p = new URLSearchParams({
+    client_id: CONFIG.GOOGLE_CLIENT_ID,
+    redirect_uri: r,
+    response_type: "id_token",
+    scope: "openid email profile",
+    nonce: hashedNonce,
+    prompt: "select_account"
   });
+  location.href = "https://accounts.google.com/o/oauth2/v2/auth?" + p.toString();
 }
 
-async function syncUserState(session) {
-  clearInterval(pollTimer);
-  currentSession = session;
-  if (!session) {
-    currentProfile = null;
-    showView("viewAuth");
-    initGoogleAuth();
-    return;
-  }
+function renderGoogleButton() {
+  const wrap = $("googleBtnWrap");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-secondary";
+  btn.style.cssText = "width:100%;max-width:300px;background:#fff;color:#111827;border:1px solid #d1d5db;";
+  btn.textContent = "Continue with Google";
+  btn.onclick = loginWithGoogle;
+  wrap.appendChild(btn);
+}
+
+async function fetchProfile(uid) {
+  const { data, error } = await sb.from("profiles").select("*").eq("id", uid).maybeSingle();
+  if (!error && data) return data;
   try {
     const r = await edgeCall({ action: "my_status" }, true);
     const d = await r.json();
-    currentProfile = d.profile;
+    return d.profile || null;
   } catch (_) {
-    currentProfile = null;
+    return null;
   }
-  if (!currentProfile || !currentProfile.username || !currentProfile.avatar_url) {
-    $("compFullName").value = currentProfile?.full_name || session.user?.user_metadata?.full_name || "";
-    showView("viewComplete");
-    return;
+}
+
+async function syncUserState(session) {
+  if (handlingAuth) return;
+  handlingAuth = true;
+  clearInterval(pollTimer);
+  try {
+    currentSession = session;
+    if (!session) {
+      currentProfile = null;
+      showView("viewAuth");
+      renderGoogleButton();
+      return;
+    }
+
+    let prof = await fetchProfile(session.user.id);
+    if (!prof) {
+      const m = session.user.user_metadata || {};
+      const { data: created } = await sb.from("profiles").insert({
+        id: session.user.id,
+        email: session.user.email,
+        name: m.full_name || m.name || "",
+        photo_url: "",
+        profile_completed: false,
+        approved: false
+      }).select("*").maybeSingle();
+      prof = created || null;
+    }
+    currentProfile = prof;
+
+    if (!currentProfile || !currentProfile.profile_completed || !currentProfile.username || !currentProfile.photo_url) {
+      $("compFullName").value = currentProfile?.name || session.user?.user_metadata?.full_name || "";
+      showView("viewComplete");
+      return;
+    }
+
+    if (currentProfile.banned) {
+      $("blockedMsg").textContent = "Your account has been suspended or rejected by an administrator.";
+      showView("viewBlocked");
+      return;
+    }
+
+    if (!currentProfile.approved) {
+      $("pendingAvatar").src = currentProfile.photo_url;
+      $("pendingName").textContent = (currentProfile.name || "User") + " (@" + currentProfile.username + ")";
+      showView("viewPending");
+      startApprovalPolling();
+      return;
+    }
+
+    $("studioAvatar").src = currentProfile.photo_url;
+    $("studioUserName").textContent = currentProfile.name || currentProfile.username;
+    showView("viewStudio");
+    populateVoiceSelect();
+    refreshElevenLabsStatus();
+  } finally {
+    handlingAuth = false;
   }
-  if (currentProfile.is_banned || currentProfile.status === "rejected") {
-    $("blockedMsg").textContent = currentProfile.is_banned
-      ? "Your account has been suspended by an administrator."
-      : "Your membership request was not approved.";
-    showView("viewBlocked");
-    return;
-  }
-  if (currentProfile.status === "pending") {
-    $("pendingAvatar").src = currentProfile.avatar_url;
-    $("pendingName").textContent = currentProfile.full_name + " (@" + currentProfile.username + ")";
-    showView("viewPending");
-    startApprovalPolling();
-    return;
-  }
-  $("studioAvatar").src = currentProfile.avatar_url;
-  $("studioUserName").textContent = currentProfile.full_name;
-  showView("viewStudio");
-  populateVoiceSelect();
-  refreshElevenLabsStatus();
 }
 
 function startApprovalPolling() {
@@ -177,19 +215,18 @@ function startApprovalPolling() {
   pollTimer = setInterval(async () => {
     if (!currentSession) return clearInterval(pollTimer);
     try {
-      const r = await edgeCall({ action: "my_status" }, true);
-      const d = await r.json();
-      if (d.profile && d.profile.status === "approved" && !d.profile.is_banned) {
+      const fp = await fetchProfile(currentSession.user.id);
+      if (fp && fp.approved && !fp.banned) {
         clearInterval(pollTimer);
         playReadySound();
         sendBrowserNotify("Account Approved!", "Welcome to Voice Studio. Your account is now active.");
         syncUserState(currentSession);
-      } else if (d.profile && (d.profile.status === "rejected" || d.profile.is_banned)) {
+      } else if (fp && fp.banned) {
         clearInterval(pollTimer);
         syncUserState(currentSession);
       }
     } catch (_) {}
-  }, 5000);
+  }, 4500);
 }
 
 function populateVoiceSelect() {
@@ -474,13 +511,20 @@ function bindEvents() {
     const password = $("loginPass").value;
     if (!identifier || !password) return showToast("Enter email/username and password.", "error");
     if (!identifier.includes("@")) {
-      const r = await edgeCall({ action: "lookup_email", username: identifier });
-      const d = await r.json();
-      if (!d.email) return showToast("Username not found.", "error");
-      identifier = d.email;
+      const cleanUn = identifier.toLowerCase().replace(/^@/, "");
+      const { data: em } = await sb.rpc("get_email_by_username", { p_username: cleanUn });
+      if (em) {
+        identifier = em;
+      } else {
+        const r = await edgeCall({ action: "lookup_email", username: cleanUn });
+        const d = await r.json().catch(() => ({}));
+        if (!d.email) return showToast("Username not found.", "error");
+        identifier = d.email;
+      }
     }
-    const { error } = await sb.auth.signInWithPassword({ email: identifier, password });
-    if (error) showToast(error.message, "error");
+    const { data, error } = await sb.auth.signInWithPassword({ email: identifier, password });
+    if (error) return showToast(error.message, "error");
+    if (data?.session) syncUserState(data.session);
   };
 
   $("signUpForm").onsubmit = async (e) => {
@@ -490,16 +534,26 @@ function bindEvents() {
     if (!email || password.length < 6) return showToast("Valid email and 6+ char password required.", "error");
     const { data, error } = await sb.auth.signUp({ email, password });
     if (error) return showToast(error.message, "error");
-    if (data.session) showToast("Account created! Complete your profile.", "success");
-    else showToast("Check your email to confirm, then sign in.", "info");
+    if (data.session) {
+      showToast("Account created! Complete your profile.", "success");
+      syncUserState(data.session);
+    } else {
+      showToast("Check your email to confirm, then sign in.", "info");
+    }
   };
 
   $("forgotPassBtn").onclick = async () => {
-    const email = prompt("Enter your account email to receive a password reset link:");
-    if (!email) return;
-    const { error } = await sb.auth.resetPasswordForEmail(email.trim(), { redirectTo: window.location.origin });
+    let raw = prompt("Enter your account Email or Username to receive a password reset link:");
+    if (!raw) return;
+    raw = raw.trim();
+    if (!raw.includes("@")) {
+      const { data: em } = await sb.rpc("get_email_by_username", { p_username: raw.toLowerCase().replace(/^@/, "") });
+      if (em) raw = em;
+    }
+    const r = location.origin + location.pathname.replace(/index\.html$/, "");
+    const { error } = await sb.auth.resetPasswordForEmail(raw, { redirectTo: r });
     if (error) showToast(error.message, "error");
-    else showToast("Reset link sent to your email!", "success");
+    else showToast("Reset link sent to " + raw + "!", "success");
   };
 
   $("resetForm").onsubmit = async (e) => {
@@ -509,6 +563,7 @@ function bindEvents() {
     const { error } = await sb.auth.updateUser({ password: p });
     if (error) return showToast(error.message, "error");
     showToast("Password updated!", "success");
+    history.replaceState(null, "", location.pathname);
     const { data } = await sb.auth.getSession();
     syncUserState(data.session);
   };
@@ -540,10 +595,10 @@ function bindEvents() {
 
   $("completeForm").onsubmit = async (e) => {
     e.preventDefault();
-    const full_name = $("compFullName").value.trim();
+    const name = $("compFullName").value.trim();
     const username = $("compUsername").value.trim();
     const password = $("compPassword").value;
-    if (!full_name || username.length < 3 || password.length < 6) {
+    if (!name || username.length < 3 || password.length < 6) {
       return showToast("Fill Name, Username (3+ chars), and Password (6+ chars).", "error");
     }
     if (!avatarBlob) return showToast("Please upload a profile photo (cropped to 240x240).", "error");
@@ -551,12 +606,12 @@ function bindEvents() {
     try {
       const pwRes = await sb.auth.updateUser({ password });
       if (pwRes.error && !String(pwRes.error.message).toLowerCase().includes("different")) throw pwRes.error;
-      const filePath = currentSession.user.id + ".jpg";
-      const up = await sb.storage.from("avatars").upload(filePath, avatarBlob, { upsert: true, contentType: "image/jpeg" });
+      const filePath = currentSession.user.id + "/av_" + Date.now() + ".jpg";
+      const up = await sb.storage.from("avatars").upload(filePath, avatarBlob, { contentType: "image/jpeg" });
       if (up.error) throw up.error;
       const { data: pub } = sb.storage.from("avatars").getPublicUrl(filePath);
-      const avatar_url = pub.publicUrl + "?t=" + Date.now();
-      const res = await edgeCall({ action: "complete_profile", full_name, username, avatar_url }, true);
+      const photo_url = pub.publicUrl;
+      const res = await edgeCall({ action: "complete_profile", name, username, photo_url }, true);
       const d = await res.json();
       if (!d.ok) throw new Error(d.error || "Failed saving profile");
       showToast("Profile submitted for admin approval!", "success");
@@ -629,7 +684,7 @@ function bindEvents() {
   $("closeContactBtn").onclick = () => $("contactModal").classList.add("hidden");
   $("contactForm").onsubmit = async (e) => {
     e.preventDefault();
-    const name = $("contactName").value.trim() || currentProfile?.full_name || "User";
+    const name = $("contactName").value.trim() || currentProfile?.name || "User";
     const email = $("contactEmail").value.trim() || currentSession?.user?.email || "";
     const message = $("contactMsg").value.trim();
     if (!message) return showToast("Write a message first.", "error");
@@ -653,18 +708,49 @@ window.addEventListener("DOMContentLoaded", async () => {
   setupAvatarCropper();
   loadSiteInfo();
 
+  const q = new URLSearchParams(location.search);
+  const h = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const authErr = q.get("error_description") || h.get("error_description") || q.get("error") || h.get("error");
+  if (authErr) {
+    showToast("Login Error: " + decodeURIComponent(authErr.replace(/\+/g, " ")), "error");
+    history.replaceState(null, "", location.pathname);
+  }
+
+  if (location.hash.includes("type=recovery") || q.get("type") === "recovery") {
+    showView("viewReset");
+    return;
+  }
+
+  const idToken = h.get("id_token");
+  if (idToken) {
+    const rawNonce = localStorage.getItem("vs_g_nonce") || "";
+    localStorage.removeItem("vs_g_nonce");
+    history.replaceState(null, "", location.pathname);
+    const { data, error } = await sb.auth.signInWithIdToken({
+      provider: "google",
+      token: idToken,
+      nonce: rawNonce || undefined
+    });
+    if (error) {
+      showToast("Google Login Error: " + error.message, "error");
+      showView("viewAuth");
+      renderGoogleButton();
+      return;
+    }
+    if (data?.session) {
+      await syncUserState(data.session);
+      return;
+    }
+  }
+
   sb.auth.onAuthStateChange((event, session) => {
     if (event === "PASSWORD_RECOVERY") {
       showView("viewReset");
-      return;
+    } else if (event === "SIGNED_OUT") {
+      syncUserState(null);
     }
-    syncUserState(session);
   });
 
-  if (window.location.hash.includes("type=recovery")) {
-    showView("viewReset");
-  } else {
-    const { data } = await sb.auth.getSession();
-    syncUserState(data.session);
-  }
+  const { data } = await sb.auth.getSession();
+  await syncUserState(data.session);
 });
